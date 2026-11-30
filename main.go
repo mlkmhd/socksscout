@@ -174,6 +174,9 @@ func (u upstream) connect(ctx context.Context, target string) (net.Conn, error) 
 	dialer := net.Dialer{KeepAliveConfig: net.KeepAliveConfig{
 		Enable: true, Idle: 20 * time.Second, Interval: 5 * time.Second, Count: 3,
 	}}
+	if u.protocol == "direct" {
+		return dialer.DialContext(ctx, "tcp", target)
+	}
 	conn, err := dialer.DialContext(ctx, "tcp", u.address)
 	if err != nil {
 		return nil, err
@@ -361,9 +364,13 @@ func serveClient(ctx context.Context, client net.Conn, pool *proxyPool) {
 		return
 	}
 	client.SetDeadline(time.Time{})
-	pipe(client, &observedTunnel{Conn: remote, timeout: streamTimeout, fail: func(err error) {
+	pipe(client, watchUpstream(pool, route, remote))
+}
+
+func watchUpstream(pool *proxyPool, route upstream, remote net.Conn) net.Conn {
+	return &observedTunnel{Conn: remote, timeout: streamTimeout, fail: func(err error) {
 		pool.fail(route, err)
-	}})
+	}}
 }
 
 type observedTunnel struct {
@@ -434,6 +441,23 @@ func pipe(client, remote net.Conn) {
 }
 
 func main() {
+	probe, err := loadProbeConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
+	httpProxy, err := loadHTTPProxyConfig(probe)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if len(os.Args) > 1 {
+		if len(os.Args) != 2 || os.Args[1] != "check" || httpProxy.listen == "" {
+			log.Fatal("usage: local-proxy [check] (check requires HTTP mode)")
+		}
+		if err = probe.verify(context.Background(), upstream{protocol: "http", address: httpProxy.checkAddr}); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	refresh := time.Hour
 	if raw := os.Getenv("REFRESH_INTERVAL"); raw != "" {
 		value, err := time.ParseDuration(raw)
@@ -444,16 +468,20 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	listener, err := net.Listen("tcp", listenerAddr)
+	address, serve, protocol := listenerAddr, serveClient, "SOCKS5"
+	if httpProxy.listen != "" {
+		address, serve, protocol = httpProxy.listen, httpProxy.serve, "HTTP proxy"
+	}
+	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer listener.Close()
 	go func() { <-ctx.Done(); listener.Close() }()
 	pool := &proxyPool{retry: make(chan struct{}, 1)}
-	go runDiscovery(ctx, pool, refresh)
+	go probe.runDiscovery(ctx, pool, refresh)
 	limit := make(chan struct{}, 128)
-	log.Printf("SOCKS5 listening on %s, listing refresh every %s", listenerAddr, refresh)
+	log.Printf("%s listening on %s, listing refresh every %s", protocol, address, refresh)
 	for {
 		client, err := listener.Accept()
 		if err != nil {
@@ -466,7 +494,7 @@ func main() {
 		case limit <- struct{}{}:
 			go func() {
 				defer func() { <-limit }()
-				serveClient(ctx, client, pool)
+				serve(ctx, client, pool)
 			}()
 		default:
 			client.Close()

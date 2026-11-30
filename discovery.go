@@ -14,7 +14,10 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -130,30 +133,86 @@ type measurement struct {
 	telegram bool
 }
 
-func probe(ctx context.Context, route upstream) (measurement, bool) {
+type probeConfig struct {
+	url      string
+	target   string
+	status   int
+	contains string
+	telegram bool
+	direct   bool
+}
+
+func loadProbeConfig() (probeConfig, error) {
+	raw := os.Getenv("PROBE_URL")
+	if raw == "" {
+		return probeConfig{url: probeURL, status: http.StatusOK, contains: "\ncolo=", telegram: true}, nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme != "https" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || !publicHost(parsed.Hostname()) {
+		return probeConfig{}, fmt.Errorf("PROBE_URL must be an HTTPS URL to a public host without credentials, query, or fragment")
+	}
+	port := parsed.Port()
+	if port == "" {
+		port = "443"
+	}
+	if portNumber, err := strconv.ParseUint(port, 10, 16); err != nil || portNumber == 0 {
+		return probeConfig{}, fmt.Errorf("invalid port in PROBE_URL")
+	}
+	status := http.StatusOK
+	if rawStatus := os.Getenv("PROBE_STATUS"); rawStatus != "" {
+		status, err = strconv.Atoi(rawStatus)
+		if err != nil || status < 200 || status > 599 {
+			return probeConfig{}, fmt.Errorf("invalid PROBE_STATUS")
+		}
+	}
+	return probeConfig{
+		url: raw, target: net.JoinHostPort(strings.ToLower(parsed.Hostname()), port), status: status,
+		contains: os.Getenv("PROBE_BODY_CONTAINS"), direct: os.Getenv("PROBE_DIRECT_FIRST") == "true",
+	}, nil
+}
+
+func (config probeConfig) probe(ctx context.Context, route upstream) (measurement, bool) {
+	result := measurement{route: route}
+	start := time.Now()
+	if err := config.verify(ctx, route); err != nil {
+		return result, false
+	}
+	result.latency = time.Since(start)
+	if config.telegram {
+		result.telegram = probeTelegram(ctx, route)
+	}
+	return result, true
+}
+
+func (config probeConfig) verify(ctx context.Context, route upstream) error {
 	transport := &http.Transport{
 		DialContext:       func(ctx context.Context, _, addr string) (net.Conn, error) { return route.connect(ctx, addr) },
 		DisableKeepAlives: true,
 	}
 	client := &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: noRedirect}
-	start := time.Now()
-	result := measurement{route: route}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, config.url, nil)
 	if err != nil {
-		return result, false
+		return err
 	}
 	response, err := client.Do(req)
 	if err != nil {
-		return result, false
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != config.status {
+		return fmt.Errorf("unexpected probe HTTP status %d", response.StatusCode)
+	}
+	if config.contains == "" {
+		return nil
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 8192))
-	response.Body.Close()
-	if err != nil || response.StatusCode != http.StatusOK || !strings.Contains(string(body), "\ncolo=") {
-		return result, false
+	if err != nil {
+		return err
 	}
-	result.latency = time.Since(start)
-	result.telegram = probeTelegram(ctx, route)
-	return result, true
+	if !strings.Contains(string(body), config.contains) {
+		return fmt.Errorf("unexpected probe response")
+	}
+	return nil
 }
 
 // Check the first MTProto handshake response without using account credentials.
@@ -204,12 +263,12 @@ func probeTelegram(ctx context.Context, route upstream) bool {
 		binary.LittleEndian.Uint32(response[20:24]) == 0x05162463 && bytes.Equal(response[24:40], nonce[:])
 }
 
-func probeBatch(ctx context.Context, candidates []upstream) []measurement {
+func (config probeConfig) probeBatch(ctx context.Context, candidates []upstream) []measurement {
 	var wait sync.WaitGroup
 	verified := make(chan measurement, len(candidates))
 	for _, route := range candidates {
 		wait.Go(func() {
-			if result, ok := probe(ctx, route); ok {
+			if result, ok := config.probe(ctx, route); ok {
 				verified <- result
 			}
 		})
@@ -225,6 +284,12 @@ func probeBatch(ctx context.Context, candidates []upstream) []measurement {
 
 func selectFastest(pool *proxyPool, good []measurement) {
 	slices.SortFunc(good, func(a, b measurement) int {
+		if (a.route.protocol == "direct") != (b.route.protocol == "direct") {
+			if a.route.protocol == "direct" {
+				return -1
+			}
+			return 1
+		}
 		if a.telegram != b.telegram {
 			if a.telegram {
 				return -1
@@ -252,11 +317,14 @@ func selectFastest(pool *proxyPool, good []measurement) {
 	}
 }
 
-func refreshPool(ctx context.Context, pool *proxyPool, candidates []upstream) {
+func (config probeConfig) refreshPool(ctx context.Context, pool *proxyPool, candidates []upstream) {
 	var good []measurement
 	seen := make(map[upstream]bool)
 	var queue []upstream
 	current := pool.snapshot()
+	if config.direct {
+		current = append([]upstream{{protocol: "direct"}}, current...)
+	}
 	for _, route := range append(current, candidates...) {
 		if !seen[route] {
 			seen[route] = true
@@ -267,7 +335,7 @@ func refreshPool(ctx context.Context, pool *proxyPool, candidates []upstream) {
 		if ctx.Err() != nil {
 			return
 		}
-		results := probeBatch(ctx, batch)
+		results := config.probeBatch(ctx, batch)
 		good = append(good, results...)
 		if len(results) > 0 && len(pool.snapshot()) == 0 {
 			// Start serving while the rest of the candidates are being measured.
@@ -280,13 +348,13 @@ func refreshPool(ctx context.Context, pool *proxyPool, candidates []upstream) {
 	}
 }
 
-func checkPool(ctx context.Context, pool *proxyPool) {
+func (config probeConfig) checkPool(ctx context.Context, pool *proxyPool) {
 	routes := pool.snapshot()
 	if len(routes) == 0 {
 		return
 	}
 	verified := make(map[upstream]bool)
-	for _, result := range probeBatch(ctx, routes) {
+	for _, result := range config.probeBatch(ctx, routes) {
 		verified[result.route] = true
 	}
 	if ctx.Err() != nil {
@@ -299,9 +367,9 @@ func checkPool(ctx context.Context, pool *proxyPool) {
 	}
 }
 
-func runDiscovery(ctx context.Context, pool *proxyPool, interval time.Duration) {
+func (config probeConfig) runDiscovery(ctx context.Context, pool *proxyPool, interval time.Duration) {
 	discovery := discovery{feeds: make(map[string][]upstream)}
-	scan := func() { refreshPool(ctx, pool, discovery.fetch(ctx, pool)) }
+	scan := func() { config.refreshPool(ctx, pool, discovery.fetch(ctx, pool)) }
 	scan()
 	lastScan := time.Now()
 	listTicker := time.NewTicker(interval)
@@ -316,7 +384,7 @@ func runDiscovery(ctx context.Context, pool *proxyPool, interval time.Duration) 
 		if len(candidates) == 0 {
 			candidates = discovery.fetch(ctx, pool)
 		}
-		refreshPool(ctx, pool, candidates)
+		config.refreshPool(ctx, pool, candidates)
 		lastScan = time.Now()
 	}
 	for {
@@ -327,7 +395,7 @@ func runDiscovery(ctx context.Context, pool *proxyPool, interval time.Duration) 
 			scan()
 			lastScan = time.Now()
 		case <-healthTicker.C:
-			checkPool(ctx, pool)
+			config.checkPool(ctx, pool)
 			recover()
 		case <-pool.retry:
 			recover()
