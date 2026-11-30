@@ -1,0 +1,4 @@
+/local-proxy
+.DS_Store
+.env
+.env.*

@@ -1,0 +1,4 @@
+services:
+  proxy:
+    image: my-own-proxy:local
+    build: .
