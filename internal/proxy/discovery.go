@@ -1,4 +1,4 @@
-package main
+package proxy
 
 import (
 	"bufio"
@@ -8,6 +8,8 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"github.com/mlkmhd/socksscout/internal/endpoint"
+	"github.com/mlkmhd/socksscout/internal/v2ray"
 	"io"
 	"log"
 	mathrand "math/rand/v2"
@@ -24,19 +26,42 @@ import (
 )
 
 const (
-	poolSize       = 5
-	probeURL       = "https://www.cloudflare.com/cdn-cgi/trace"
-	maxFeedSize    = 512 << 10
-	probeBatchSize = 24
-	maxPerFeed     = 96
+	poolSize         = 5
+	probeURL         = "https://www.cloudflare.com/cdn-cgi/trace"
+	maxFeedSize      = 512 << 10
+	maxV2RayFeedSize = 8 << 20
+	probeBatchSize   = 24
+	maxPerFeed       = 96
 )
 
 // A built-in Telegram Desktop production data center.
 const telegramDC = "149.154.167.51:443"
 
-var feedBases = []string{
-	"https://raw.githubusercontent.com/Dahono-com/free-proxy-list/main/proxies/",
-	"https://cdn.jsdelivr.net/gh/Dahono-com/free-proxy-list@main/proxies/",
+type proxyFeed struct {
+	protocol              string
+	repository            string
+	directory             string
+	limit                 int64
+	sampleSize, sampleTop int
+	parse                 func(io.Reader, string) ([]upstream, error)
+}
+
+var proxyFeeds = []proxyFeed{
+	{"socks5", "Dahono-com/free-proxy-list", "proxies", maxFeedSize, maxPerFeed, 36, parseFeed},
+	{"http", "Dahono-com/free-proxy-list", "proxies", maxFeedSize, maxPerFeed, 36, parseFeed},
+	{"vless", "barry-far/V2ray-Config", "Splitted-By-Protocol", maxV2RayFeedSize, 12, 4, parseV2RayFeed},
+	{"vmess", "barry-far/V2ray-Config", "Splitted-By-Protocol", maxV2RayFeedSize, 12, 4, parseV2RayFeed},
+	{"trojan", "barry-far/V2ray-Config", "Splitted-By-Protocol", maxV2RayFeedSize, 12, 4, parseV2RayFeed},
+	{"ss", "barry-far/V2ray-Config", "Splitted-By-Protocol", maxV2RayFeedSize, 12, 4, parseV2RayFeed},
+}
+
+func parseV2RayFeed(r io.Reader, protocol string) ([]upstream, error) {
+	endpoints, err := v2ray.ParseFeed(r, protocol)
+	routes := make([]upstream, 0, len(endpoints))
+	for _, entry := range endpoints {
+		routes = append(routes, upstream{protocol: entry.Protocol, address: entry.Address, profile: entry.Profile})
+	}
+	return routes, err
 }
 
 func parseFeed(r io.Reader, protocol string) ([]upstream, error) {
@@ -47,7 +72,7 @@ func parseFeed(r io.Reader, protocol string) ([]upstream, error) {
 	for scanner.Scan() {
 		line := strings.TrimPrefix(strings.TrimSpace(scanner.Text()), protocol+"://")
 		addr, err := netip.ParseAddrPort(line)
-		if err != nil || addr.Port() == 0 || !publicIP(addr.Addr()) || seen[addr] {
+		if err != nil || addr.Port() == 0 || !endpoint.PublicIP(addr.Addr()) || seen[addr] {
 			continue
 		}
 		seen[addr] = true
@@ -56,9 +81,13 @@ func parseFeed(r io.Reader, protocol string) ([]upstream, error) {
 	return routes, scanner.Err()
 }
 
-func download(ctx context.Context, client *http.Client, protocol string) ([]upstream, error) {
-	for _, base := range feedBases {
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, base+protocol+".txt", nil)
+func (f proxyFeed) download(ctx context.Context, client *http.Client) ([]upstream, error) {
+	path := "/" + f.directory + "/" + f.protocol + ".txt"
+	for _, endpoint := range []string{
+		"https://raw.githubusercontent.com/" + f.repository + "/main" + path,
+		"https://cdn.jsdelivr.net/gh/" + f.repository + "@main" + path,
+	} {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -66,25 +95,28 @@ func download(ctx context.Context, client *http.Client, protocol string) ([]upst
 		if err != nil {
 			continue
 		}
-		body := &io.LimitedReader{R: response.Body, N: maxFeedSize + 1}
-		routes, parseErr := parseFeed(body, protocol)
+		if response.StatusCode != http.StatusOK {
+			response.Body.Close()
+			continue
+		}
+		body := &io.LimitedReader{R: response.Body, N: f.limit + 1}
+		routes, parseErr := f.parse(body, f.protocol)
 		response.Body.Close()
-		if response.StatusCode == http.StatusOK && parseErr == nil && body.N > 0 && len(routes) > 0 {
+		if parseErr == nil && body.N > 0 && len(routes) > 0 {
 			return routes, nil
 		}
 	}
-	return nil, fmt.Errorf("%s list unavailable", protocol)
+	return nil, fmt.Errorf("%s list unavailable", f.protocol)
 }
 
-func sample(routes []upstream) []upstream {
-	if len(routes) <= maxPerFeed {
+func (f proxyFeed) sample(routes []upstream) []upstream {
+	if len(routes) <= f.sampleSize {
 		return routes
 	}
-	const top = 36
-	result := append([]upstream(nil), routes[:top]...)
-	remaining := append([]upstream(nil), routes[top:]...)
+	result := slices.Clone(routes[:f.sampleTop])
+	remaining := slices.Clone(routes[f.sampleTop:])
 	mathrand.Shuffle(len(remaining), func(i, j int) { remaining[i], remaining[j] = remaining[j], remaining[i] })
-	return append(result, remaining[:maxPerFeed-top]...)
+	return append(result, remaining[:f.sampleSize-f.sampleTop]...)
 }
 
 type discovery struct {
@@ -92,35 +124,51 @@ type discovery struct {
 }
 
 func (d *discovery) fetch(ctx context.Context, pool *proxyPool) []upstream {
-	for _, protocol := range []string{"socks5", "http"} {
-		// Both mirror URLs are verified using the system CA bundle, including via an upstream.
-		transport := &http.Transport{DisableKeepAlives: true}
-		routes, err := download(ctx, &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: noRedirect}, protocol)
-		if err != nil && len(pool.snapshot()) > 0 {
-			transport = &http.Transport{DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-				return pool.connect(ctx, addr)
-			}, DisableKeepAlives: true}
-			routes, err = download(ctx, &http.Client{Transport: transport, Timeout: 6 * time.Second, CheckRedirect: noRedirect}, protocol)
-		}
-		if err != nil {
-			log.Printf("%v; cached candidates=%d", err, len(d.feeds[protocol]))
+	direct := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 5 * time.Second, CheckRedirect: noRedirect}
+	fallback := &http.Client{
+		Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			conn, _, err := pool.connect(ctx, addr, pool.snapshot())
+			return conn, err
+		}},
+		Timeout: 6 * time.Second, CheckRedirect: noRedirect,
+	}
+	results := make([][]upstream, len(proxyFeeds))
+	var wait sync.WaitGroup
+	for i, feed := range proxyFeeds {
+		wait.Go(func() {
+			routes, err := feed.download(ctx, direct)
+			if err != nil && ctx.Err() == nil && len(pool.snapshot()) > 0 {
+				routes, _ = feed.download(ctx, fallback)
+			}
+			results[i] = routes
+		})
+	}
+	wait.Wait()
+	for i, feed := range proxyFeeds {
+		if len(results[i]) == 0 {
+			log.Printf("%s %s list unavailable; cached candidates=%d", feed.repository, feed.protocol, len(d.feeds[feed.protocol]))
 			continue
 		}
-		d.feeds[protocol] = routes
-		log.Printf("downloaded %d %s candidates", len(routes), protocol)
+		d.feeds[feed.protocol] = results[i]
+		log.Printf("downloaded %d %s candidates from %s", len(results[i]), feed.protocol, feed.repository)
 	}
 	return d.candidates()
 }
 
 func (d *discovery) candidates() []upstream {
-	socks, httpRoutes := sample(d.feeds["socks5"]), sample(d.feeds["http"])
+	samples := make([][]upstream, 0, len(proxyFeeds))
+	var largest int
+	for _, feed := range proxyFeeds {
+		routes := feed.sample(d.feeds[feed.protocol])
+		samples = append(samples, routes)
+		largest = max(largest, len(routes))
+	}
 	var candidates []upstream
-	for i := 0; i < max(len(socks), len(httpRoutes)); i++ {
-		if i < len(socks) {
-			candidates = append(candidates, socks[i])
-		}
-		if i < len(httpRoutes) {
-			candidates = append(candidates, httpRoutes[i])
+	for i := 0; i < largest; i++ {
+		for _, routes := range samples {
+			if i < len(routes) {
+				candidates = append(candidates, routes[i])
+			}
 		}
 	}
 	return candidates
@@ -147,7 +195,7 @@ func loadProbeConfig() (probeConfig, error) {
 		return probeConfig{url: probeURL, status: http.StatusOK, contains: "\ncolo=", telegram: true}, nil
 	}
 	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Scheme != "https" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || !publicHost(parsed.Hostname()) {
+	if err != nil || parsed.Scheme != "https" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || !endpoint.PublicHost(parsed.Hostname()) {
 		return probeConfig{}, fmt.Errorf("PROBE_URL must be an HTTPS URL to a public host without credentials, query, or fragment")
 	}
 	port := parsed.Port()
@@ -304,7 +352,7 @@ func selectFastest(pool *proxyPool, good []measurement) {
 	pool.set(routes)
 	active := pool.snapshot()
 	if len(active) == 0 {
-		log.Print("no verified upstream; a recovery scan will retry")
+		log.Print("no verified upstream")
 		return
 	}
 	for _, best := range good {
@@ -369,19 +417,19 @@ func (config probeConfig) checkPool(ctx context.Context, pool *proxyPool) {
 func (config probeConfig) runDiscovery(ctx context.Context, pool *proxyPool, interval time.Duration) {
 	discovery := discovery{feeds: make(map[string][]upstream)}
 	scan := func() { config.refreshPool(ctx, pool, discovery.fetch(ctx, pool)) }
-	scan()
-	lastScan := time.Now()
 	listTicker := time.NewTicker(interval)
 	defer listTicker.Stop()
 	healthTicker := time.NewTicker(time.Minute)
 	defer healthTicker.Stop()
+	scan()
+	lastScan := time.Now()
 	recover := func() {
-		if len(pool.snapshot()) >= 2 || time.Since(lastScan) < 30*time.Second {
+		if len(pool.snapshot()) >= poolSize || time.Since(lastScan) < 30*time.Second {
 			return
 		}
 		candidates := discovery.candidates()
-		if len(candidates) == 0 {
-			candidates = discovery.fetch(ctx, pool)
+		if len(candidates) == 0 && !config.direct {
+			return
 		}
 		config.refreshPool(ctx, pool, candidates)
 		lastScan = time.Now()

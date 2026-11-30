@@ -1,4 +1,4 @@
-package main
+package proxy
 
 import (
 	"bufio"
@@ -78,10 +78,9 @@ func (config httpProxyConfig) serve(ctx context.Context, client net.Conn, pool *
 			break
 		}
 	}
-	setupTimeout := poolSize * tunnelTimeout
-	client.SetDeadline(time.Now().Add(setupTimeout + 2*time.Second))
-	setup, cancel := context.WithTimeout(ctx, setupTimeout)
-	remote, err := pool.connect(setup, config.target)
+	client.SetDeadline(time.Now().Add(clientSetupTimeout + 2*time.Second))
+	setup, cancel := context.WithTimeout(ctx, clientSetupTimeout)
+	remote, err := pool.connectForClient(setup, config.target)
 	cancel()
 	if err != nil {
 		writeHTTPStatus(client, "502 Bad Gateway")

@@ -1,4 +1,14 @@
 services:
+  data-init:
+    image: public.ecr.aws/docker/library/alpine:3.23
+    user: "0:0"
+    command: ["sh", "-ec", "chgrp 65534 /data && chmod g+rwxs /data"]
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, FOWNER]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./data:/data
   proxy:
     image: ghcr.io/mlkmhd/socksscout:latest
     restart: unless-stopped
@@ -6,6 +16,12 @@ services:
       - "127.0.0.1:1080:1080/tcp"
     environment:
       REFRESH_INTERVAL: "1h"
+      UPSTREAM_METRICS_FILE: "/data/upstream-metrics.csv"
+    depends_on:
+      data-init:
+        condition: service_completed_successfully
+    volumes:
+      - ./data:/data
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
