@@ -98,8 +98,7 @@ func (d *discovery) fetch(ctx context.Context, pool *proxyPool) []upstream {
 		routes, err := download(ctx, &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: noRedirect}, protocol)
 		if err != nil && len(pool.snapshot()) > 0 {
 			transport = &http.Transport{DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-				conn, _, err := pool.connect(ctx, addr)
-				return conn, err
+				return pool.connect(ctx, addr)
 			}, DisableKeepAlives: true}
 			routes, err = download(ctx, &http.Client{Transport: transport, Timeout: 6 * time.Second, CheckRedirect: noRedirect}, protocol)
 		}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -53,6 +54,12 @@ func readConnect(conn net.Conn) (string, error) {
 }
 
 func TestLocalSocksToHTTPConnectWithFailover(t *testing.T) {
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead := upstream{"http", closed.Addr().String()}
+	defer closed.Close()
 	bad, badDone := listenOnce(t, func(conn net.Conn) error {
 		if _, err := readConnect(conn); err != nil {
 			return err
@@ -73,12 +80,15 @@ func TestLocalSocksToHTTPConnectWithFailover(t *testing.T) {
 		return err
 	})
 	pool := &proxyPool{retry: make(chan struct{}, 1)}
-	pool.set([]upstream{{"http", bad}, {"http", good}})
+	rejected, backup := upstream{"http", bad}, upstream{"http", good}
+	routes := []upstream{dead, rejected, backup}
+	pool.set(routes)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer listener.Close()
+	closed.Close()
 	go func() {
 		if conn, err := listener.Accept(); err == nil {
 			serveClient(t.Context(), conn, pool)
@@ -104,6 +114,14 @@ func TestLocalSocksToHTTPConnectWithFailover(t *testing.T) {
 	}
 	if len(pool.retry) != 1 {
 		t.Fatal("failover should trigger a rescan")
+	}
+	// An upstream TCP dial failure remains global even after an in-flight scan finishes.
+	pool.set(routes)
+	if got := pool.snapshot(); !slices.Equal(got, []upstream{rejected, backup}) {
+		t.Fatalf("active routes = %v", got)
+	}
+	if got := pool.routesFor("example.com:443"); !slices.Equal(got, []upstream{backup, rejected}) {
+		t.Fatalf("rejected destination routes = %v", got)
 	}
 }
 
@@ -166,29 +184,18 @@ func TestEstablishedTunnelFailurePromotesBackup(t *testing.T) {
 	primary, fallback := upstream{"http", broken}, upstream{"http", backup}
 	pool := &proxyPool{retry: make(chan struct{}, 1)}
 	pool.set([]upstream{primary, fallback})
-	connect := func() net.Conn {
-		client, relay := net.Pipe()
-		t.Cleanup(func() { client.Close() })
-		go serveClient(t.Context(), relay, pool)
-		client.SetDeadline(time.Now().Add(3 * time.Second))
-		if err := socksConnect(client, "example.com:443"); err != nil {
-			t.Fatal(err)
-		}
-		return client
-	}
-	first := connect()
+	first := connectLocalSocks(t, pool, "example.com:443")
 	if _, err := first.Write([]byte{1}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := first.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 		t.Fatalf("expected client tunnel to close, got %v", err)
 	}
-	// A scan that started before the failure must not immediately restore the bad route.
 	pool.set([]upstream{primary, fallback})
-	if got := pool.snapshot(); !slices.Equal(got, []upstream{fallback}) {
-		t.Fatalf("active routes after failure = %v", got)
+	if got := pool.routesFor("elsewhere.example:443"); !slices.Equal(got, []upstream{primary, fallback}) {
+		t.Fatalf("routes to an unaffected destination = %v", got)
 	}
-	second := connect()
+	second := connectLocalSocks(t, pool, "example.com:443")
 	var data [7]byte
 	if _, err := io.ReadFull(second, data[:]); err != nil || string(data[:]) != " backup" {
 		t.Fatalf("backup reply %q, error %v", data, err)
@@ -200,12 +207,94 @@ func TestEstablishedTunnelFailurePromotesBackup(t *testing.T) {
 	}
 }
 
+func connectLocalSocks(t *testing.T, pool *proxyPool, target string) net.Conn {
+	t.Helper()
+	client, relay := net.Pipe()
+	t.Cleanup(func() { client.Close() })
+	go serveClient(t.Context(), relay, pool)
+	client.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := socksConnect(client, target); err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func TestSlowFirstResponseReroutesNewConnections(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	respond := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(respond)
+	slow, slowDone := listenOnce(t, func(conn net.Conn) error {
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
+		if _, err := readConnect(conn); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\n\r\n"); err != nil {
+			return err
+		}
+		var request [1]byte
+		if _, err := io.ReadFull(conn, request[:]); err != nil {
+			return err
+		}
+		<-release
+		_, err := io.WriteString(conn, "slow")
+		return err
+	})
+	fast, fastDone := listenOnce(t, func(conn net.Conn) error {
+		if _, err := readConnect(conn); err != nil {
+			return err
+		}
+		_, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\n\r\nfast")
+		return err
+	})
+	primary, backup := upstream{"http", slow}, upstream{"http", fast}
+	pool := &proxyPool{}
+	pool.set([]upstream{primary, backup})
+	first := connectLocalSocks(t, pool, "Example.COM.:443")
+	if _, err := first.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(routeLatencyTarget + 2*time.Second)
+	defer deadline.Stop()
+	for pool.routesFor("example.com:443")[0] != backup {
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatal("slow route was not deprioritized while the first response was pending")
+		}
+	}
+	if got := pool.routesFor("elsewhere.example:443"); !slices.Equal(got, []upstream{primary, backup}) {
+		t.Fatalf("routes to an unaffected destination = %v", got)
+	}
+	second := connectLocalSocks(t, pool, "example.com:443")
+	var data [4]byte
+	if _, err := io.ReadFull(second, data[:]); err != nil || string(data[:]) != "fast" {
+		t.Fatalf("backup response = %q, error = %v", data, err)
+	}
+	respond()
+	if _, err := io.ReadFull(first, data[:]); err != nil || string(data[:]) != "slow" {
+		t.Fatalf("original response = %q, error = %v", data, err)
+	}
+	pool.set([]upstream{primary, backup})
+	if got := pool.routesFor("example.com:443"); !slices.Equal(got, []upstream{backup, primary}) {
+		t.Fatalf("routes after scan = %v", got)
+	}
+	for _, done := range []<-chan error{slowDone, fastDone} {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestNoFirstResponseTimesOut(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
 	defer server.Close()
 	failed := make(chan error, 1)
-	tunnel := &observedTunnel{Conn: client, timeout: 25 * time.Millisecond, fail: func(err error) { failed <- err }}
+	tunnel := &observedTunnel{Conn: client, timeout: 25 * time.Millisecond,
+		observe: func(_ time.Duration, err error) { failed <- err }}
 	go io.Copy(io.Discard, server)
 	if _, err := tunnel.Write([]byte{1}); err != nil {
 		t.Fatal(err)

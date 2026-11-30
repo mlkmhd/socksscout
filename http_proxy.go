@@ -81,7 +81,7 @@ func (config httpProxyConfig) serve(ctx context.Context, client net.Conn, pool *
 	setupTimeout := poolSize * tunnelTimeout
 	client.SetDeadline(time.Now().Add(setupTimeout + 2*time.Second))
 	setup, cancel := context.WithTimeout(ctx, setupTimeout)
-	remote, route, err := pool.connect(setup, config.target)
+	remote, err := pool.connect(setup, config.target)
 	cancel()
 	if err != nil {
 		writeHTTPStatus(client, "502 Bad Gateway")
@@ -92,7 +92,7 @@ func (config httpProxyConfig) serve(ctx context.Context, client net.Conn, pool *
 		return
 	}
 	client.SetDeadline(time.Time{})
-	pipe(buffered, watchUpstream(pool, route, remote))
+	pipe(buffered, remote)
 }
 
 func (config httpProxyConfig) forwardToFallback(ctx context.Context, client net.Conn, firstLine []byte) {

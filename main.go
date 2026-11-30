@@ -16,7 +16,6 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 )
@@ -24,91 +23,16 @@ import (
 const (
 	listenerAddr  = ":1080"
 	tunnelTimeout = 4 * time.Second
-	streamTimeout = 15 * time.Second
-	routeCooldown = time.Minute
 )
 
-var errConnectRejected = errors.New("upstream rejected the destination")
+var (
+	errConnectRejected = errors.New("upstream rejected the destination")
+	errUpstreamDial    = errors.New("could not connect to upstream")
+)
 
 type upstream struct {
 	protocol string
 	address  string
-}
-
-type proxyPool struct {
-	mu          sync.RWMutex
-	routes      []upstream
-	unavailable map[upstream]time.Time
-	retry       chan struct{}
-}
-
-func (p *proxyPool) snapshot() []upstream {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return append([]upstream(nil), p.routes...)
-}
-
-func (p *proxyPool) set(routes []upstream) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	now := time.Now()
-	for route, until := range p.unavailable {
-		if !now.Before(until) {
-			delete(p.unavailable, route)
-		}
-	}
-	p.routes = nil
-	for _, route := range routes {
-		if p.unavailable[route].IsZero() && len(p.routes) < poolSize {
-			p.routes = append(p.routes, route)
-		}
-	}
-}
-
-func (p *proxyPool) fail(route upstream, err error) {
-	p.mu.Lock()
-	for i, candidate := range p.routes {
-		if candidate != route {
-			continue
-		}
-		p.routes = append(p.routes[:i], p.routes[i+1:]...)
-		if p.unavailable == nil {
-			p.unavailable = make(map[upstream]time.Time)
-		}
-		p.unavailable[route] = time.Now().Add(routeCooldown)
-		log.Printf("upstream %s %s failed: %v; %d routes left", route.protocol, route.address, err, len(p.routes))
-		break
-	}
-	p.mu.Unlock()
-	p.rescan()
-}
-
-func (p *proxyPool) rescan() {
-	select {
-	case p.retry <- struct{}{}:
-	default:
-	}
-}
-
-func (p *proxyPool) connect(ctx context.Context, target string) (net.Conn, upstream, error) {
-	for i, route := range p.snapshot() {
-		if ctx.Err() != nil {
-			break
-		}
-		conn, err := route.connect(ctx, target)
-		if err == nil {
-			if i > 0 {
-				p.rescan()
-			}
-			return conn, route, nil
-		}
-		// An explicit rejection can be specific to this destination.
-		if ctx.Err() == nil && !errors.Is(err, errConnectRejected) {
-			p.fail(route, err)
-		}
-	}
-	p.rescan()
-	return nil, upstream{}, errors.New("no upstream accepted the connection")
 }
 
 var blocked = []netip.Prefix{
@@ -179,7 +103,7 @@ func (u upstream) connect(ctx context.Context, target string) (net.Conn, error) 
 	}
 	conn, err := dialer.DialContext(ctx, "tcp", u.address)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errUpstreamDial, err)
 	}
 	deadline, _ := ctx.Deadline()
 	conn.SetDeadline(deadline)
@@ -353,7 +277,7 @@ func serveClient(ctx context.Context, client net.Conn, pool *proxyPool) {
 	setupCtx, cancel := context.WithTimeout(ctx, setupTimeout)
 	defer cancel()
 	client.SetDeadline(time.Now().Add(setupTimeout + 2*time.Second))
-	remote, route, err := pool.connect(setupCtx, net.JoinHostPort(host, strconv.Itoa(int(port))))
+	remote, err := pool.connect(setupCtx, net.JoinHostPort(host, strconv.Itoa(int(port))))
 	cancel()
 	if err != nil {
 		writeSocksReply(client, 4)
@@ -364,60 +288,7 @@ func serveClient(ctx context.Context, client net.Conn, pool *proxyPool) {
 		return
 	}
 	client.SetDeadline(time.Time{})
-	pipe(client, watchUpstream(pool, route, remote))
-}
-
-func watchUpstream(pool *proxyPool, route upstream, remote net.Conn) net.Conn {
-	return &observedTunnel{Conn: remote, timeout: streamTimeout, fail: func(err error) {
-		pool.fail(route, err)
-	}}
-}
-
-type observedTunnel struct {
-	net.Conn
-	mu               sync.Mutex
-	started, replied bool
-	timeout          time.Duration
-	fail             func(error)
-}
-
-func (c *observedTunnel) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	c.mu.Lock()
-	if n > 0 && !c.replied {
-		c.replied = true
-		c.SetReadDeadline(time.Time{})
-	}
-	if errors.Is(err, io.EOF) && c.started && !c.replied {
-		err = io.ErrUnexpectedEOF
-	}
-	c.mu.Unlock()
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-		c.fail(err)
-	}
-	return n, err
-}
-
-func (c *observedTunnel) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	if !c.started && len(p) > 0 {
-		c.started = true
-		if !c.replied {
-			c.SetReadDeadline(time.Now().Add(c.timeout))
-		}
-	}
-	c.mu.Unlock()
-	c.SetWriteDeadline(time.Now().Add(c.timeout))
-	n, err := c.Conn.Write(p)
-	c.SetWriteDeadline(time.Time{})
-	if err != nil && !errors.Is(err, net.ErrClosed) {
-		c.fail(err)
-	}
-	return n, err
-}
-
-func (c *observedTunnel) CloseWrite() error {
-	return c.Conn.(interface{ CloseWrite() error }).CloseWrite()
+	pipe(client, remote)
 }
 
 func pipe(client, remote net.Conn) {
