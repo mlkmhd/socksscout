@@ -35,7 +35,7 @@ func TestHTTPProxyScopesPublicUpstreamsToProbeTarget(t *testing.T) {
 	})
 	config := httpProxyConfig{target: target, fallback: fallback}
 	pool := &proxyPool{retry: make(chan struct{}, 1)}
-	pool.set([]upstream{{protocol: "http", address: public}})
+	setTestRoutes(pool, []upstream{{protocol: "http", address: public}})
 	serve := func(conn net.Conn) error {
 		config.serve(ctx, conn, pool)
 		return nil

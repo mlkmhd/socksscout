@@ -28,6 +28,9 @@ import (
 const (
 	poolSize         = 5
 	probeURL         = "https://www.cloudflare.com/cdn-cgi/trace"
+	webProbeBytes    = 64 << 10
+	webProbeTimeout  = 10 * time.Second
+	minWebRoutes     = 2
 	maxFeedSize      = 512 << 10
 	maxV2RayFeedSize = 8 << 20
 	probeBatchSize   = 24
@@ -36,6 +39,16 @@ const (
 
 // A built-in Telegram Desktop production data center.
 const telegramDC = "149.154.167.51:443"
+
+type downloadProbe struct {
+	url   string
+	bytes int64
+}
+
+var webDownloadProbes = []downloadProbe{
+	{"https://speed.cloudflare.com/__down?bytes=65536", webProbeBytes},
+	{"https://cdn.jsdelivr.net/npm/lodash@4.17.21/lodash.min.js", 73015},
+}
 
 type proxyFeed struct {
 	protocol              string
@@ -120,10 +133,21 @@ func (f proxyFeed) sample(routes []upstream) []upstream {
 }
 
 type discovery struct {
-	feeds map[string][]upstream
+	sources []proxyFeed
+	feeds   map[string][]upstream
 }
 
-func (d *discovery) fetch(ctx context.Context, pool *proxyPool) []upstream {
+func newDiscovery(disableXray bool) discovery {
+	sources := proxyFeeds
+	if disableXray {
+		sources = slices.DeleteFunc(slices.Clone(sources), func(feed proxyFeed) bool {
+			return feed.protocol != "http" && feed.protocol != "socks5"
+		})
+	}
+	return discovery{sources: sources, feeds: make(map[string][]upstream)}
+}
+
+func (d *discovery) fetch(ctx context.Context, pool *proxyPool) {
 	direct := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 5 * time.Second, CheckRedirect: noRedirect}
 	fallback := &http.Client{
 		Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
@@ -132,9 +156,9 @@ func (d *discovery) fetch(ctx context.Context, pool *proxyPool) []upstream {
 		}},
 		Timeout: 6 * time.Second, CheckRedirect: noRedirect,
 	}
-	results := make([][]upstream, len(proxyFeeds))
+	results := make([][]upstream, len(d.sources))
 	var wait sync.WaitGroup
-	for i, feed := range proxyFeeds {
+	for i, feed := range d.sources {
 		wait.Go(func() {
 			routes, err := feed.download(ctx, direct)
 			if err != nil && ctx.Err() == nil && len(pool.snapshot()) > 0 {
@@ -144,7 +168,7 @@ func (d *discovery) fetch(ctx context.Context, pool *proxyPool) []upstream {
 		})
 	}
 	wait.Wait()
-	for i, feed := range proxyFeeds {
+	for i, feed := range d.sources {
 		if len(results[i]) == 0 {
 			log.Printf("%s %s list unavailable; cached candidates=%d", feed.repository, feed.protocol, len(d.feeds[feed.protocol]))
 			continue
@@ -152,13 +176,23 @@ func (d *discovery) fetch(ctx context.Context, pool *proxyPool) []upstream {
 		d.feeds[feed.protocol] = results[i]
 		log.Printf("downloaded %d %s candidates from %s", len(results[i]), feed.protocol, feed.repository)
 	}
-	return d.candidates()
 }
 
-func (d *discovery) candidates() []upstream {
-	samples := make([][]upstream, 0, len(proxyFeeds))
+func (d *discovery) candidates(findWebRoutes bool) []upstream {
+	samples := make([][]upstream, 0, len(d.sources))
 	var largest int
-	for _, feed := range proxyFeeds {
+	for _, feed := range d.sources {
+		// When web routes are scarce, spend more of the same search budget on subscription routes.
+		if findWebRoutes {
+			switch feed.protocol {
+			case "socks5", "http":
+				feed.sampleSize = 48
+			case "vless", "vmess":
+				feed.sampleSize, feed.sampleTop = 48, 12
+			case "trojan", "ss":
+				feed.sampleSize, feed.sampleTop = 24, 8
+			}
+		}
 		routes := feed.sample(d.feeds[feed.protocol])
 		samples = append(samples, routes)
 		largest = max(largest, len(routes))
@@ -175,24 +209,27 @@ func (d *discovery) candidates() []upstream {
 }
 
 type measurement struct {
-	route    upstream
-	latency  time.Duration
-	telegram bool
+	route       upstream
+	latency     time.Duration
+	telegram    bool
+	webVerified bool
+	web         webProbeSample
 }
 
 type probeConfig struct {
-	url      string
-	target   string
-	status   int
-	contains string
-	telegram bool
-	direct   bool
+	url       string
+	target    string
+	status    int
+	contains  string
+	telegram  bool
+	direct    bool
+	webProbes []downloadProbe
 }
 
 func loadProbeConfig() (probeConfig, error) {
 	raw := os.Getenv("PROBE_URL")
 	if raw == "" {
-		return probeConfig{url: probeURL, status: http.StatusOK, contains: "\ncolo=", telegram: true}, nil
+		return probeConfig{url: probeURL, status: http.StatusOK, contains: "\ncolo=", telegram: true, webProbes: webDownloadProbes}, nil
 	}
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Scheme != "https" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || !endpoint.PublicHost(parsed.Hostname()) {
@@ -225,18 +262,76 @@ func (config probeConfig) probe(ctx context.Context, route upstream) (measuremen
 		return result, false
 	}
 	result.latency = time.Since(start)
-	if config.telegram {
-		result.telegram = probeTelegram(ctx, route)
+	if len(config.webProbes) == 0 {
+		// A custom probe checks the explicitly configured destination.
+		result.webVerified = true
+		return result, true
 	}
+	var wait sync.WaitGroup
+	if config.telegram {
+		wait.Go(func() { result.telegram = probeTelegram(ctx, route) })
+	}
+	result.web = webProbeSample{stats: probeWeb(ctx, route, config.webProbes), checkedAt: time.Now()}
+	result.webVerified = result.web.stats.completed > 0
+	wait.Wait()
 	return result, true
 }
 
-func (config probeConfig) verify(ctx context.Context, route upstream) error {
+func probeClient(route upstream, timeout time.Duration) *http.Client {
 	transport := &http.Transport{
 		DialContext:       func(ctx context.Context, _, addr string) (net.Conn, error) { return route.connect(ctx, addr) },
 		DisableKeepAlives: true,
 	}
-	client := &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: noRedirect}
+	return &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: noRedirect}
+}
+
+func probeWeb(ctx context.Context, route upstream, probes []downloadProbe) webProbeStats {
+	results := make(chan webProbeStats, len(probes))
+	client := probeClient(route, webProbeTimeout)
+	for _, probe := range probes {
+		go func() {
+			start := time.Now()
+			result := webProbeStats{attempts: 1}
+			if verifyWebDownload(ctx, client, probe) == nil {
+				result.completed = 1
+				result.bytes = probe.bytes
+				result.elapsed = time.Since(start)
+			}
+			results <- result
+		}()
+	}
+	var stats webProbeStats
+	for range probes {
+		stats.add(<-results)
+	}
+	return stats
+}
+
+func verifyWebDownload(ctx context.Context, client *http.Client, probe downloadProbe) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probe.url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected download probe HTTP status %d", resp.StatusCode)
+	}
+	size, err := io.Copy(io.Discard, io.LimitReader(resp.Body, probe.bytes+1))
+	if err != nil {
+		return err
+	}
+	if size != probe.bytes {
+		return fmt.Errorf("download probe received %d bytes, expected %d", size, probe.bytes)
+	}
+	return nil
+}
+
+func (config probeConfig) verify(ctx context.Context, route upstream) error {
+	client := probeClient(route, 5*time.Second)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, config.url, nil)
 	if err != nil {
 		return err
@@ -337,6 +432,12 @@ func selectFastest(pool *proxyPool, good []measurement) {
 			}
 			return 1
 		}
+		if a.webVerified != b.webVerified {
+			if a.webVerified {
+				return -1
+			}
+			return 1
+		}
 		if a.telegram != b.telegram {
 			if a.telegram {
 				return -1
@@ -345,11 +446,7 @@ func selectFastest(pool *proxyPool, good []measurement) {
 		}
 		return cmp.Compare(a.latency, b.latency)
 	})
-	routes := make([]upstream, 0, len(good))
-	for _, result := range good {
-		routes = append(routes, result.route)
-	}
-	pool.set(routes)
+	pool.set(good)
 	active := pool.snapshot()
 	if len(active) == 0 {
 		log.Print("no verified upstream")
@@ -357,8 +454,15 @@ func selectFastest(pool *proxyPool, good []measurement) {
 	}
 	for _, best := range good {
 		if best.route == active[0] {
-			log.Printf("selected %s %s: verified HTTPS latency=%s telegram MTProto=%t; available=%d",
-				best.route.protocol, best.route.address, best.latency.Round(time.Millisecond), best.telegram, len(active))
+			var stats webProbeStats
+			pool.mu.RLock()
+			if state := pool.metrics[best.route]; state != nil {
+				stats = state.recentWebStats(time.Now())
+			}
+			pool.mu.RUnlock()
+			log.Printf("selected %s %s: verified HTTPS latency=%s telegram MTProto=%t; available=%d web_verified=%d web_probes=%d/%d web_probe_kib_s=%s",
+				best.route.protocol, best.route.address, best.latency.Round(time.Millisecond), best.telegram, len(active), pool.webRouteCount(),
+				stats.completed, stats.attempts, formatKiBRate(stats.downloadRate()))
 			return
 		}
 	}
@@ -368,7 +472,7 @@ func (config probeConfig) refreshPool(ctx context.Context, pool *proxyPool, cand
 	var good []measurement
 	seen := make(map[upstream]bool)
 	var queue []upstream
-	current := pool.snapshot()
+	current := pool.discoveryRoutes(true)
 	if config.direct {
 		current = append([]upstream{{protocol: "direct"}}, current...)
 	}
@@ -378,15 +482,23 @@ func (config probeConfig) refreshPool(ctx context.Context, pool *proxyPool, cand
 			queue = append(queue, route)
 		}
 	}
+	webPublished := pool.webRouteCount()
+	webFound := 0
 	for batch := range slices.Chunk(queue, probeBatchSize) {
 		if ctx.Err() != nil {
 			return
 		}
 		results := config.probeBatch(ctx, batch)
 		good = append(good, results...)
-		if len(results) > 0 && len(pool.snapshot()) == 0 {
+		for _, result := range results {
+			if result.webVerified {
+				webFound++
+			}
+		}
+		if webPublished < minWebRoutes && webFound > webPublished || len(results) > 0 && len(pool.snapshot()) == 0 {
 			// Start serving while the rest of the candidates are being measured.
-			selectFastest(pool, append([]measurement(nil), good...))
+			selectFastest(pool, slices.Clone(good))
+			webPublished = pool.webRouteCount()
 		}
 	}
 	if ctx.Err() == nil {
@@ -396,27 +508,49 @@ func (config probeConfig) refreshPool(ctx context.Context, pool *proxyPool, cand
 }
 
 func (config probeConfig) checkPool(ctx context.Context, pool *proxyPool) {
-	routes := pool.snapshot()
+	routes := pool.discoveryRoutes(false)
 	if len(routes) == 0 {
 		return
 	}
-	verified := make(map[upstream]bool)
-	for _, result := range config.probeBatch(ctx, routes) {
-		verified[result.route] = true
+	verified := make(map[upstream]measurement)
+	for batch := range slices.Chunk(routes, probeBatchSize) {
+		for _, result := range config.probeBatch(ctx, batch) {
+			verified[result.route] = result
+		}
+		if ctx.Err() != nil {
+			return
+		}
 	}
 	if ctx.Err() != nil {
 		return
 	}
+	pool.mu.Lock()
+	for route, result := range verified {
+		if state := pool.metrics[route]; state != nil {
+			if state.webVerified != result.webVerified {
+				log.Printf("upstream %s web_verified=%t", route.routeID(), result.webVerified)
+			}
+			state.updateWeb(result)
+		}
+	}
+	pool.rank(time.Now())
+	pool.mu.Unlock()
 	for _, route := range routes {
-		if !verified[route] {
+		if _, ok := verified[route]; !ok {
 			pool.fail(route, fmt.Errorf("HTTPS health check failed"))
 		}
 	}
 }
 
-func (config probeConfig) runDiscovery(ctx context.Context, pool *proxyPool, interval time.Duration) {
-	discovery := discovery{feeds: make(map[string][]upstream)}
-	scan := func() { config.refreshPool(ctx, pool, discovery.fetch(ctx, pool)) }
+func (config probeConfig) runDiscovery(ctx context.Context, pool *proxyPool, interval time.Duration, disableXray bool) {
+	discovery := newDiscovery(disableXray)
+	candidates := func() []upstream {
+		return discovery.candidates(!disableXray && len(config.webProbes) > 0 && pool.webRouteCount() < minWebRoutes)
+	}
+	scan := func() {
+		discovery.fetch(ctx, pool)
+		config.refreshPool(ctx, pool, candidates())
+	}
 	listTicker := time.NewTicker(interval)
 	defer listTicker.Stop()
 	healthTicker := time.NewTicker(time.Minute)
@@ -424,14 +558,18 @@ func (config probeConfig) runDiscovery(ctx context.Context, pool *proxyPool, int
 	scan()
 	lastScan := time.Now()
 	recover := func() {
-		if len(pool.snapshot()) >= poolSize || time.Since(lastScan) < 30*time.Second {
+		webRoutes := pool.webRouteCount()
+		if time.Since(lastScan) < 30*time.Second || (webRoutes >= minWebRoutes && len(pool.snapshot()) >= poolSize) {
 			return
 		}
-		candidates := discovery.candidates()
-		if len(candidates) == 0 && !config.direct {
+		if webRoutes == 1 && time.Since(lastScan) < 2*time.Minute && len(pool.snapshot()) >= poolSize {
 			return
 		}
-		config.refreshPool(ctx, pool, candidates)
+		queue := candidates()
+		if len(queue) == 0 && !config.direct {
+			return
+		}
+		config.refreshPool(ctx, pool, queue)
 		lastScan = time.Now()
 	}
 	for {

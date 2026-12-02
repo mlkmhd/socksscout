@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 )
@@ -62,6 +63,13 @@ func Run() {
 		}
 		refresh = value
 	}
+	disableXray := false
+	if raw := os.Getenv("DISABLE_XRAY_UPSTREAMS"); raw != "" {
+		disableXray, err = strconv.ParseBool(raw)
+		if err != nil {
+			log.Fatal("DISABLE_XRAY_UPSTREAMS must be true or false")
+		}
+	}
 	metricsPath := os.Getenv("UPSTREAM_METRICS_FILE")
 	if metricsPath == "" {
 		metricsPath = "data/upstream-metrics.csv"
@@ -87,7 +95,7 @@ func Run() {
 		defer close(metricsDone)
 		pool.runSpeedChecks(ctx, metricsPath)
 	}()
-	go probe.runDiscovery(ctx, pool, refresh)
+	go probe.runDiscovery(ctx, pool, refresh, disableXray)
 	limit := make(chan struct{}, 128)
 	log.Printf("%s listening on %s, listing refresh every %s, upstream speed ranking every %s",
 		protocol, address, refresh, speedCheckInterval)

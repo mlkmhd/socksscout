@@ -16,10 +16,12 @@ const (
 )
 
 type speedRow struct {
-	route      upstream
-	window     trafficStats
-	measured   trafficStats
-	measuredAt time.Time
+	route       upstream
+	window      trafficStats
+	measured    trafficStats
+	measuredAt  time.Time
+	webVerified bool
+	webProbes   webProbeStats
 }
 
 func (p *proxyPool) evaluateSpeeds(now time.Time) []speedRow {
@@ -32,12 +34,15 @@ func (p *proxyPool) evaluateSpeeds(now time.Time) []speedRow {
 			state.measured, state.measuredAt = trafficStats{}, time.Time{}
 		}
 	}
-	p.rank()
+	p.rank(now)
 
 	rows := make([]speedRow, 0, len(p.routes))
 	for _, route := range p.routes {
 		state := p.metrics[route]
-		rows = append(rows, speedRow{route, state.window, state.measured, state.measuredAt})
+		rows = append(rows, speedRow{
+			route: route, window: state.window, measured: state.measured, measuredAt: state.measuredAt,
+			webVerified: state.webVerified, webProbes: state.recentWebStats(now),
+		})
 		state.window = trafficStats{}
 	}
 	return rows
@@ -51,8 +56,10 @@ func (p *proxyPool) runSpeedChecks(ctx context.Context, path string) {
 			log.Printf("save upstream metrics: %v", err)
 		}
 		if len(rows) > 0 {
-			log.Printf("ranked %d verified routes; first=%s download_kib_s=%s",
-				len(rows), rows[0].route.routeID(), formatDownloadRate(rows[0].measured))
+			first := rows[0]
+			log.Printf("ranked %d verified routes; first=%s web_probes=%d/%d web_probe_kib_s=%s download_kib_s=%s",
+				len(rows), first.route.routeID(), first.webProbes.completed, first.webProbes.attempts,
+				formatKiBRate(first.webProbes.downloadRate()), formatKiBRate(first.measured.downloadRate()))
 		}
 	}
 	ticker := time.NewTicker(speedCheckInterval)
@@ -81,7 +88,8 @@ func saveUpstreamMetrics(path string, evaluatedAt time.Time, rows []speedRow) er
 	writer := csv.NewWriter(file)
 	if err := writer.Write([]string{
 		"rank", "upstream", "active", "download_kib_s", "download_bytes", "download_active_ms",
-		"measured_at", "evaluated_at", "latency_ms", "latency_samples",
+		"measured_at", "evaluated_at", "latency_ms", "latency_samples", "web_verified",
+		"web_probes_completed", "web_probes_attempted", "web_probe_kib_s",
 	}); err != nil {
 		return err
 	}
@@ -92,9 +100,11 @@ func saveUpstreamMetrics(path string, evaluatedAt time.Time, rows []speedRow) er
 		}
 		if err := writer.Write([]string{
 			strconv.Itoa(i + 1), row.route.routeID(), strconv.FormatBool(i < poolSize),
-			formatDownloadRate(row.measured), strconv.FormatUint(row.measured.downloadBytes, 10),
+			formatKiBRate(row.measured.downloadRate()), strconv.FormatUint(row.measured.downloadBytes, 10),
 			formatMilliseconds(row.measured.downloadTime), measuredAt, evaluatedAt.UTC().Format(time.RFC3339Nano),
 			formatMilliseconds(row.window.averageLatency()), strconv.FormatUint(row.window.firstByteSamples, 10),
+			strconv.FormatBool(row.webVerified),
+			strconv.Itoa(row.webProbes.completed), strconv.Itoa(row.webProbes.attempts), formatKiBRate(row.webProbes.downloadRate()),
 		}); err != nil {
 			return err
 		}
@@ -115,8 +125,8 @@ func saveUpstreamMetrics(path string, evaluatedAt time.Time, rows []speedRow) er
 	return os.Rename(file.Name(), path)
 }
 
-func formatDownloadRate(sample trafficStats) string {
-	if rate := sample.downloadRate(); rate > 0 {
+func formatKiBRate(rate float64) string {
+	if rate > 0 {
 		return strconv.FormatFloat(rate, 'f', 2, 64)
 	}
 	return ""

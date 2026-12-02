@@ -92,7 +92,7 @@ func TestClientTunnelRecordsDownloadForUpstream(t *testing.T) {
 	})
 	route := upstream{protocol: "http", address: address}
 	pool := &proxyPool{}
-	pool.set([]upstream{route})
+	setTestRoutes(pool, []upstream{route})
 	client, err := pool.connectForClient(t.Context(), "1.1.1.1:443")
 	if err != nil {
 		t.Fatal(err)

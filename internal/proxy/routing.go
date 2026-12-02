@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,14 +18,18 @@ const (
 	routeCooldown      = time.Minute
 	routeTrialEvery    = 10
 	clientSetupTimeout = (poolSize + 1) * tunnelTimeout
+	maxRouteTargets    = 128
 )
 
 type routeMetrics struct {
-	priority   int
-	lastUsed   time.Time
-	window     trafficStats
-	measured   trafficStats
-	measuredAt time.Time
+	priority    int
+	lastUsed    time.Time
+	window      trafficStats
+	measured    trafficStats
+	measuredAt  time.Time
+	webVerified bool
+	webHistory  [webProbeHistorySize]webProbeSample
+	targets     map[string]targetResult
 }
 
 type proxyPool struct {
@@ -42,7 +47,7 @@ func (p *proxyPool) snapshot() []upstream {
 	return slices.Clone(p.routes[:min(len(p.routes), poolSize)])
 }
 
-func (p *proxyPool) set(routes []upstream) {
+func (p *proxyPool) set(routes []measurement) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
@@ -53,7 +58,8 @@ func (p *proxyPool) set(routes []upstream) {
 	}
 	metrics := make(map[upstream]*routeMetrics, len(routes))
 	p.routes = p.routes[:0]
-	for priority, route := range routes {
+	for priority, result := range routes {
+		route := result.route
 		if !p.unavailable[route].IsZero() || metrics[route] != nil {
 			continue
 		}
@@ -62,15 +68,16 @@ func (p *proxyPool) set(routes []upstream) {
 			state = &routeMetrics{}
 		}
 		state.priority = priority
+		state.updateWeb(result)
 		metrics[route] = state
 		p.routes = append(p.routes, route)
 	}
 	p.metrics = metrics
-	p.rank()
+	p.rank(now)
 }
 
 // The caller holds p.mu. Discovery order breaks ties and seeds unmeasured routes.
-func (p *proxyPool) rank() {
+func (p *proxyPool) rank(now time.Time) {
 	slices.SortFunc(p.routes, func(a, b upstream) int {
 		if a.protocol != b.protocol {
 			switch {
@@ -81,6 +88,29 @@ func (p *proxyPool) rank() {
 			}
 		}
 		left, right := p.metrics[a], p.metrics[b]
+		if left.webVerified != right.webVerified {
+			if left.webVerified {
+				return -1
+			}
+			return 1
+		}
+		leftHasProbes, rightHasProbes := !left.webHistory[0].checkedAt.IsZero(), !right.webHistory[0].checkedAt.IsZero()
+		if left.webVerified && leftHasProbes != rightHasProbes {
+			if leftHasProbes {
+				return -1
+			}
+			return 1
+		}
+		if left.webVerified && leftHasProbes {
+			a, b := left.recentWebStats(now), right.recentWebStats(now)
+			if bySuccess := cmp.Compare(b.successRate(), a.successRate()); bySuccess != 0 {
+				return bySuccess
+			}
+			if bySpeed := cmp.Compare(b.downloadRate(), a.downloadRate()); bySpeed != 0 {
+				return bySpeed
+			}
+			return cmp.Compare(left.priority, right.priority)
+		}
 		if byRate := cmp.Compare(right.measured.downloadRate(), left.measured.downloadRate()); byRate != 0 {
 			return byRate
 		}
@@ -122,11 +152,55 @@ func (u upstream) routeID() string {
 	return id
 }
 
-func (p *proxyPool) clientRoutes() []upstream {
+func webTarget(target string) bool {
+	_, port, _ := net.SplitHostPort(target)
+	return port == "443" || port == "80"
+}
+
+func targetKey(target string) string {
+	host, port, _ := net.SplitHostPort(target)
+	return net.JoinHostPort(strings.ToLower(strings.TrimSuffix(host, ".")), port)
+}
+
+func (p *proxyPool) webRouteCount() int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	count := 0
+	for _, route := range p.routes {
+		if p.metrics[route].webVerified {
+			count++
+		}
+	}
+	return count
+}
+
+func (p *proxyPool) clientRoutes(target string) []upstream {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	routes := slices.Clone(p.routes[:min(len(p.routes), poolSize)])
-	if len(routes) < 2 || routes[0].protocol == "direct" {
+	web := webTarget(target)
+	now := time.Now()
+	requireWebProbe := web && slices.ContainsFunc(p.routes, func(route upstream) bool {
+		state := p.metrics[route]
+		return state.webVerified && !state.targets[target].failed(now)
+	})
+	var preferred, cooling []upstream
+	for _, route := range p.routes {
+		state := p.metrics[route]
+		if requireWebProbe && !state.webVerified {
+			continue
+		}
+		if web && state.targets[target].failed(now) {
+			cooling = append(cooling, route)
+		} else {
+			preferred = append(preferred, route)
+		}
+	}
+	routes := append(slices.Clone(preferred), cooling...)
+	routes = routes[:min(len(routes), poolSize)]
+	if len(preferred) < 2 || routes[0].protocol == "direct" {
+		return routes
+	}
+	if web && !p.metrics[routes[0]].webHistory[0].checkedAt.IsZero() {
 		return routes
 	}
 
@@ -134,7 +208,7 @@ func (p *proxyPool) clientRoutes() []upstream {
 	if p.clientCount == routeTrialEvery {
 		p.clientCount = 0
 		// Let an idle verified route collect real traffic while keeping every active fallback.
-		trial := slices.MinFunc(p.routes[1:], func(a, b upstream) int {
+		trial := slices.MinFunc(preferred[1:], func(a, b upstream) int {
 			return p.metrics[a].lastUsed.Compare(p.metrics[b].lastUsed)
 		})
 		if i := slices.Index(routes, trial); i >= 0 {
@@ -142,18 +216,35 @@ func (p *proxyPool) clientRoutes() []upstream {
 		}
 		routes = slices.Insert(routes, 0, trial)
 	}
-	p.metrics[routes[0]].lastUsed = time.Now()
+	p.metrics[routes[0]].lastUsed = now
 	return routes
 }
 
 func (p *proxyPool) connectForClient(ctx context.Context, target string) (net.Conn, error) {
-	conn, route, err := p.connect(ctx, target, p.clientRoutes())
+	key := targetKey(target)
+	telegram := isTelegramTarget(target)
+	var routes []upstream
+	if telegram {
+		routes = p.telegramRoutes(key)
+	} else {
+		routes = p.clientRoutes(key)
+	}
+	conn, route, err := p.connect(ctx, target, routes)
 	if err != nil {
 		return nil, err
 	}
-	return &streamTunnel{Conn: conn, timeout: streamTimeout, report: func(sample trafficStats) {
+	tunnel := &streamTunnel{Conn: conn, timeout: streamTimeout, report: func(sample trafficStats) {
 		p.recordTraffic(route, sample)
-	}}, nil
+	}}
+	if telegram {
+		tunnel.onFirstResponse = func(responded bool) {
+			p.recordTargetResult(route, key, responded)
+		}
+	} else if webTarget(target) {
+		tunnel.onWebFailure = func() { p.recordTargetResult(route, key, false) }
+		tunnel.trackTLS = strings.HasSuffix(key, ":443")
+	}
+	return tunnel, nil
 }
 
 func (p *proxyPool) recordTraffic(route upstream, sample trafficStats) {
@@ -174,10 +265,47 @@ func (p *proxyPool) connect(ctx context.Context, target string, routes []upstrea
 		if err == nil {
 			return conn, route, nil
 		}
-		if ctx.Err() == nil && errors.Is(err, errUpstreamDial) {
+		if ctx.Err() != nil {
+			break
+		}
+		if errors.Is(err, errUpstreamDial) {
 			p.fail(route, err)
+		} else if isTelegramTarget(target) || webTarget(target) {
+			p.recordTargetResult(route, targetKey(target), false)
 		}
 	}
 	p.rescan()
 	return nil, upstream{}, errors.New("no upstream accepted the connection")
+}
+
+type targetResult struct {
+	checkedAt time.Time
+	responded bool
+}
+
+func (result targetResult) failed(now time.Time) bool {
+	return !result.responded && now.Sub(result.checkedAt) < routeCooldown
+}
+
+func (p *proxyPool) recordTargetResult(route upstream, target string, responded bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	state := p.metrics[route]
+	if state == nil {
+		return
+	}
+	if state.targets == nil {
+		state.targets = make(map[string]targetResult)
+	}
+	if _, exists := state.targets[target]; !exists && len(state.targets) >= maxRouteTargets {
+		var oldestTarget string
+		var oldest time.Time
+		for address, result := range state.targets {
+			if oldest.IsZero() || result.checkedAt.Before(oldest) {
+				oldestTarget, oldest = address, result.checkedAt
+			}
+		}
+		delete(state.targets, oldestTarget)
+	}
+	state.targets[target] = targetResult{checkedAt: time.Now(), responded: responded}
 }
